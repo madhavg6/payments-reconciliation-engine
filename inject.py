@@ -22,6 +22,19 @@ errors planted and the number of breaks reported.
 
 The key is written to disk before matching, and read back only after the
 matcher's output has been written. The matcher receives plain records only.
+
+LIMITATIONS
+
+- The easy set only shows that the matcher follows its own rules. Neither set
+  measures real-world accuracy, and the hard totals depend on the mix of cases.
+- Leftovers are paired in amount order, not by closeness. With a missing row and
+  a wrong amount in one group, the wrong two rows are often paired.
+- A Stripe charge posted twice, the second time with a wrong amount, is called
+  missing_in_source although its ID does exist in the source. The rule looks for
+  the exact amount, not the ID.
+- Planted wrong amounts are mostly within 10% of the original. A matcher that
+  paired the closest amounts would therefore look better on this test than it
+  might on real errors, such as a wrong decimal place or a swapped amount.
 """
 
 import argparse
@@ -268,6 +281,10 @@ def print_scores(name, by_seed):
     print(f"  detected, any label: {detected} of {len(planted)} planted"
           f" ({ratio(detected, len(planted)).strip()});"
           f" {len(reported) - detected} reported breaks match no planted error")
+    damaged = {(seed, tuple(p["group"])) for seed, (ps, _) in by_seed.items() for p in ps}
+    noticed = {(seed, tuple(r["group"])) for seed, (_, rs) in by_seed.items() for r in rs}
+    print(f"  damaged groups with at least one break: {len(damaged & noticed)} of"
+          f" {len(damaged)} ({ratio(len(damaged & noticed), len(damaged)).strip()})")
     recalls = [sum(p["correct"] for p in ps) / len(ps) for ps, _ in by_seed.values()]
     print(f"  recall per seed: lowest {min(recalls):.1%}, highest {max(recalls):.1%}")
 

@@ -52,6 +52,21 @@ def print_table(folder, start, end):
     print(f"{'total':>10} {left:>10} {right:>10} {left - right:>11}")
 
 
+def ingest_etherscan(folder, start, end):
+    """Fetch what is missing, one block per chunk."""
+    ranges = [(block, block) for block in range(start, end + 1)]
+    new = ingest_chunks(folder / "etherscan.jsonl", ranges, etherscan.fetch_block)
+    print(f"Etherscan: {new} new chunks, {len(ranges) - new} already saved")
+
+
+def ingest_alchemy(folder, start, end):
+    """Fetch what is missing, ten blocks per chunk."""
+    size = alchemy.BLOCKS_PER_CALL
+    ranges = [(b, min(b + size - 1, end)) for b in range(start, end + 1, size)]
+    new = ingest_chunks(folder / "alchemy.jsonl", ranges, alchemy.fetch_logs)
+    print(f"Alchemy:   {new} new chunks, {len(ranges) - new} already saved")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--blocks", type=int, choices=(10, 100), default=10)
@@ -60,16 +75,8 @@ def main():
 
     start, end = load_or_create_range(folder, blocks)
     print(f"Blocks {start} to {end}")
-
-    one_block = [(block, block) for block in range(start, end + 1)]
-    ten_blocks = [
-        (first, min(first + alchemy.BLOCKS_PER_CALL - 1, end))
-        for first in range(start, end + 1, alchemy.BLOCKS_PER_CALL)
-    ]
-    new = ingest_chunks(folder / "etherscan.jsonl", one_block, etherscan.fetch_block)
-    print(f"Etherscan: {new} new chunks, {len(one_block) - new} already saved")
-    new = ingest_chunks(folder / "alchemy.jsonl", ten_blocks, alchemy.fetch_logs)
-    print(f"Alchemy:   {new} new chunks, {len(ten_blocks) - new} already saved")
+    ingest_etherscan(folder, start, end)
+    ingest_alchemy(folder, start, end)
     print_table(folder, start, end)
 
 

@@ -1,6 +1,6 @@
 """Post saved raw data to Postgres, check it is complete, then reconcile.
 
-Usage: python load_ledger.py
+Usage: python load_ledger.py    (run.py does the same and records the run)
 
 The ledger side is always read back from Postgres. The check side comes from the
 raw Alchemy and Stripe balance transaction files.
@@ -9,6 +9,7 @@ raw Alchemy and Stripe balance transaction files.
 import json
 import time
 from collections import Counter
+from contextlib import contextmanager
 
 import alchemy
 import etherscan
@@ -22,6 +23,16 @@ from raw_store import load_chunks
 BLOCKS = 100
 
 
+@contextmanager
+def timed(stages, name):
+    """Record how long a block took, even if it fails."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        stages[name] = time.perf_counter() - started
+
+
 def covers_range(chunks, start, end):
     """True if the chunks hold every block from start to end exactly once."""
     blocks = [b for c in chunks for b in range(c["start"], c["end"] + 1)]
@@ -32,8 +43,8 @@ def count_records(records):
     return Counter((r["currency"], r["group"], r["amount"]) for r in records)
 
 
-def load_usdc_files(blocks):
-    folder = DATA / f"blocks_{blocks}"
+def load_usdc_files(blocks, base=DATA):
+    folder = base / f"blocks_{blocks}"
     saved = json.loads((folder / "range.json").read_text())
     chunks = {n: load_chunks(folder / f"{n}.jsonl") for n in ("etherscan", "alchemy")}
     rows = [r for c in chunks["etherscan"] for r in etherscan.rows_from_chunk(c)]
@@ -42,9 +53,9 @@ def load_usdc_files(blocks):
     return saved["start"], saved["end"], rows, logs, covered
 
 
-def load_stripe_files():
+def load_stripe_files(base=DATA):
     """Read the saved snapshot without ever fetching from Stripe."""
-    folder = stripe_ingest.FOLDER
+    folder = base / "stripe"
     cutoff = json.loads((folder / "cutoff.json").read_text())["cutoff"]
     data = {}
     for name in stripe_ingest.LISTS:
@@ -59,79 +70,107 @@ def no_network(*_args):
     raise RuntimeError("The saved Stripe data is incomplete. Run stripe_ingest.py")
 
 
-def timed_post(conn, schema, label, postings):
-    started = time.perf_counter()
-    new = ledger.post(conn, schema, postings)
-    seconds = time.perf_counter() - started
-    print(f"Posted {label}: {new} new, {len(postings) - new} already there, {seconds:.1f}s")
+def evaluate(conn, schema, base=DATA, stages=None):
+    """Post, check, and reconcile. Return everything found, without judging it."""
+    stages = {} if stages is None else stages
+    checks = []
+
+    def check(label, passed):
+        checks.append(("PASS" if passed else "FAIL", label))
+
+    with timed(stages, "read files"):
+        start, end, rows, logs, covered = load_usdc_files(BLOCKS, base)
+        cutoff, data = load_stripe_files(base)
+        transactions = data["balance_transactions"]
+        parts = from_stripe(data["charges"], data["refunds"], transactions, cutoff)
+
+    with timed(stages, "post"):
+        ledger.create_schema(conn, schema)
+        stripe_posts = ledger.stripe_postings(parts["ledger"], transactions)
+        postings = ledger.usdc_postings(rows) + stripe_posts
+        new = ledger.post(conn, schema, postings)
+
+    with timed(stages, "completeness"):
+        usdc, per_block = ledger.read_usdc(conn, schema, start, end)
+        stripe = ledger.read_stripe(conn, schema)
+        kinds = ledger.count_kinds(conn, schema)
+        for name, complete in covered.items():
+            check(f"{name} file has every block {start}-{end}", complete)
+        raw_per_block = Counter(int(row["blockNumber"]) for row in rows)
+        check(f"Postgres and raw counts agree in all {end - start + 1} blocks",
+              per_block == raw_per_block)
+        check(f"USDC records equal the raw file ({len(usdc)} and {len(rows)})",
+              count_records(usdc) == count_records(from_etherscan(rows)))
+        check(f"Stripe records equal the raw files ({len(stripe)} and {len(parts['ledger'])})",
+              count_records(stripe) == count_records(parts["ledger"]))
+        fees = sum(p["kind"] == "fee" for p in stripe_posts)
+        posted_fees = kinds.get(("stripe", "fee"), 0)
+        check(f"Stripe fees in Postgres {posted_fees}, raw file {fees}", posted_fees == fees)
+
+        balance, newer = stripe_ingest.fetch_balance(cutoff)
+        net = ledger.account_balance(conn, schema, "stripe_balance", "USD")
+        if newer:
+            checks.append(("SKIP", "Stripe balance: there is activity after the cutoff,"
+                           " so the current balance cannot be compared"))
+        else:
+            check(f"Stripe net in Postgres {net}, Balance API {balance.get('USD', 0)}",
+                  net == balance.get("USD", 0))
+
+    with timed(stages, "reconcile"):
+        results = {
+            "USDC": reconcile(usdc, from_alchemy(logs)),
+            "Stripe": reconcile(stripe, parts["source"]),
+        }
+    return {
+        "start_block": start,
+        "end_block": end,
+        "stripe_cutoff": cutoff,
+        "stripe": data,
+        "records": len(rows) + len(logs) + sum(len(items) for items in data.values()),
+        "posted": (new, len(postings) - new),
+        "not_posted": {part: len(parts[part]) for part in ("awaiting", "excluded")},
+        "checks": checks,
+        "results": results,
+        "matched": sum(r["matched"] for r in results.values()),
+        "breaks": [b for r in results.values() for b in r["breaks"]],
+    }
 
 
-def check(results, label, passed):
-    print(f"  {'PASS' if passed else 'FAIL'}  {label}")
-    results.append(passed)
+def find_problem(outcome):
+    """Return why the outcome is not a clean pass, or None."""
+    statuses = [status for status, _ in outcome["checks"]]
+    if "FAIL" in statuses:
+        return "A completeness check failed, so do not trust these results"
+    if outcome["breaks"]:
+        return f"Reconciliation found {len(outcome['breaks'])} breaks"
+    if "SKIP" in statuses:
+        return "A completeness check could not run, so this is not a full pass"
+    return None
 
 
-def print_result(label, result):
-    print(f"  {label}: matched {result['matched']}, breaks {len(result['breaks'])}")
-    for b in result["breaks"]:
-        print(f"    {b}")
+def print_outcome(outcome):
+    new, already = outcome["posted"]
+    print(f"\nPosted to Postgres: {new} new, {already} already there")
+    print("Completeness")
+    for status, label in outcome["checks"]:
+        print(f"  {status}  {label}")
+    for part, count in outcome["not_posted"].items():
+        print(f"        Stripe objects not posted, {part}: {count}")
+    print("Reconciliation (ledger side read from Postgres)")
+    for name, result in outcome["results"].items():
+        print(f"  {name}: matched {result['matched']}, breaks {len(result['breaks'])}")
+        for b in result["breaks"]:
+            print(f"    {b}")
 
 
 def run(conn, schema):
-    start, end, rows, logs, covered = load_usdc_files(BLOCKS)
-    cutoff, data = load_stripe_files()
-    transactions = data["balance_transactions"]
-    parts = from_stripe(data["charges"], data["refunds"], transactions, cutoff)
+    """Print everything found, then raise unless it was a clean pass."""
+    outcome = evaluate(conn, schema)
+    print_outcome(outcome)
+    problem = find_problem(outcome)
+    if problem:
+        raise RuntimeError(problem)
 
-    ledger.create_schema(conn, schema)
-    stripe_posts = ledger.stripe_postings(parts["ledger"], transactions)
-    timed_post(conn, schema, "USDC", ledger.usdc_postings(rows))
-    timed_post(conn, schema, "Stripe", stripe_posts)
-
-    usdc, per_block = ledger.read_usdc(conn, schema, start, end)
-    stripe = ledger.read_stripe(conn, schema)
-    kinds = ledger.count_kinds(conn, schema)
-
-    print("\nCompleteness")
-    results = []
-    for name, complete in covered.items():
-        check(results, f"{name} file has every block {start}-{end}", complete)
-    raw_per_block = Counter(int(row["blockNumber"]) for row in rows)
-    check(results, f"Postgres and raw counts agree in all {end - start + 1} blocks",
-          per_block == raw_per_block)
-    check(results, f"USDC records equal the raw file ({len(usdc)} and {len(rows)})",
-          count_records(usdc) == count_records(from_etherscan(rows)))
-    check(results, f"Stripe records equal the raw files ({len(stripe)} and {len(parts['ledger'])})",
-          count_records(stripe) == count_records(parts["ledger"]))
-    fees = sum(p["kind"] == "fee" for p in stripe_posts)
-    posted_fees = kinds.get(("stripe", "fee"), 0)
-    check(results, f"Stripe fees in Postgres {posted_fees}, raw file {fees}",
-          posted_fees == fees)
-    for part in ("awaiting", "excluded"):
-        print(f"        Stripe objects not posted, {part}: {len(parts[part])}")
-
-    balance, newer = stripe_ingest.fetch_balance(cutoff)
-    net = ledger.account_balance(conn, schema, "stripe_balance", "USD")
-    if newer:
-        print("  SKIP  Stripe balance: there is activity after the cutoff, so the"
-              " current balance cannot be compared")
-    else:
-        check(results, f"Stripe net in Postgres {net}, Balance API {balance.get('USD', 0)}",
-              net == balance.get("USD", 0))
-
-    print("\nReconciliation (ledger side read from Postgres)")
-    results_by_name = {
-        "USDC": reconcile(usdc, from_alchemy(logs)),
-        "Stripe": reconcile(stripe, parts["source"]),
-    }
-    for name, result in results_by_name.items():
-        print_result(name, result)
-    # Raised last, so a failed check never hides the breaks that explain it.
-    if not all(results):
-        raise RuntimeError("A completeness check failed, so do not trust these results")
-    breaks = sum(len(result["breaks"]) for result in results_by_name.values())
-    if breaks:
-        raise RuntimeError(f"Reconciliation found {breaks} breaks")
 
 def main():
     started = time.perf_counter()

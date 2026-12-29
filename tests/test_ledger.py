@@ -1,11 +1,7 @@
 """Ledger tests. Database tests use a temporary recon_test_* schema only."""
 
-import os
-import uuid
-
 import psycopg
 import pytest
-from psycopg import sql
 
 import config
 import ledger
@@ -85,23 +81,6 @@ def test_database_details_are_redacted(monkeypatch):
 
 
 # Database
-
-
-@pytest.fixture(scope="module")
-def conn():
-    if not os.environ.get("DATABASE_URL"):
-        pytest.skip("DATABASE_URL is not set")
-    with ledger.connect() as connection:
-        yield connection
-
-
-@pytest.fixture
-def schema(conn):
-    name = f"recon_test_{uuid.uuid4().hex[:12]}"
-    ledger.create_schema(conn, name)
-    yield name
-    assert name.startswith("recon_test_")
-    conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
 
 
 def insert(conn, entries, tx="t1"):
@@ -258,8 +237,8 @@ def test_run_fails_on_breaks_or_incomplete_data(
     rows = [row(tx, sender, receiver) for tx in ("0xt1", "0xt2")]
     files = (BLOCK, BLOCK, rows, logs[dropped_log:], {"etherscan": covered})
     empty = {name: [] for name in ("charges", "refunds", "balance_transactions")}
-    monkeypatch.setattr(load_ledger, "load_usdc_files", lambda blocks: files)
-    monkeypatch.setattr(load_ledger, "load_stripe_files", lambda: (0, empty))
+    monkeypatch.setattr(load_ledger, "load_usdc_files", lambda *args: files)
+    monkeypatch.setattr(load_ledger, "load_stripe_files", lambda *args: (0, empty))
     monkeypatch.setattr(
         load_ledger.stripe_ingest, "fetch_balance", lambda cutoff: ({}, False)
     )

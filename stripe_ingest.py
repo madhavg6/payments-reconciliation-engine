@@ -64,14 +64,22 @@ def parse_page(text, name, cutoff):
     return items, body["has_more"]
 
 
-def load_or_create_cutoff(folder):
+def load_or_create_cutoff(folder, age=CUTOFF_AGE):
+    """Choose the cutoff once, "age" seconds ago. Later runs reuse it."""
     path = folder / "cutoff.json"
     if not path.exists():
         folder.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps({"cutoff": int(time.time()) - CUTOFF_AGE}))
+        temp.write_text(json.dumps({"cutoff": int(time.time()) - age}))
         os.replace(temp, path)
     return json.loads(path.read_text())["cutoff"]
+
+
+def wait_out_cutoff(cutoff, now=time.time, sleep=time.sleep):
+    """Wait until the cutoff is CUTOFF_AGE seconds old. Return the wait."""
+    wait = max(0, cutoff + CUTOFF_AGE - now())
+    sleep(wait)
+    return wait
 
 
 def ingest_list(path, name, cutoff, send=send_page, sleep=time.sleep):
@@ -168,14 +176,18 @@ def print_report(data, cutoff):
         print(f"  {reason}: {len(amounts)}, {sum(amounts)} {currency}")
 
 
+def ingest_all(folder, cutoff):
+    data = {}
+    for name in LISTS:
+        data[name], new = ingest_list(folder / f"{name}.jsonl", name, cutoff)
+        print(f"Stripe {name}: {len(data[name])} objects, {new} new pages")
+    return data
+
+
 def main():
     cutoff = load_or_create_cutoff(FOLDER)
     print(f"Cutoff: {cutoff}")
-    data = {}
-    for name in LISTS:
-        data[name], new = ingest_list(FOLDER / f"{name}.jsonl", name, cutoff)
-        print(f"{name}: {len(data[name])} objects, {new} new pages")
-    print_report(data, cutoff)
+    print_report(ingest_all(FOLDER, cutoff), cutoff)
 
 
 if __name__ == "__main__":
