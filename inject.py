@@ -47,6 +47,7 @@ from psycopg import sql
 
 import ledger
 import load_ledger
+import run
 import stripe_ingest
 from ingest_usdc import DATA
 from matcher import reconcile
@@ -177,6 +178,16 @@ def plant(clean_ledger, clean_source, cases, rng):
         # cannot be confused.
         if Counter(led) == Counter(src):
             pools[key[0], kind_of_group(led)].append(key)
+    needed = Counter()
+    for _, currency, kind, _, count in cases:
+        needed[currency, kind] += count
+    short = [
+        f"{currency} {kind}: needs {count}, has {len(pools[currency, kind])}"
+        for (currency, kind), count in needed.items()
+        if len(pools[currency, kind]) < count
+    ]
+    if short:
+        raise RuntimeError(f"Too few groups to plant every error. {'; '.join(short)}")
     for pool in pools.values():
         rng.shuffle(pool)
 
@@ -234,10 +245,16 @@ def score(answers, breaks):
     return planted, reported
 
 
-def load_clean():
+def data_folder():
+    """Prefer the original data, so scores stay comparable after a --fresh run."""
+    original = DATA / f"blocks_{load_ledger.BLOCKS}"
+    return DATA if original.is_dir() else run.newest_complete_folder()
+
+
+def load_clean(base):
     """Return the raw USDC rows and the clean normalized records of both sides."""
-    _, _, rows, logs, _ = load_ledger.load_usdc_files(load_ledger.BLOCKS)
-    cutoff, data = load_ledger.load_stripe_files()
+    _, _, rows, logs, _ = load_ledger.load_usdc_files(load_ledger.BLOCKS, base)
+    cutoff, data = load_ledger.load_stripe_files(base)
     parts = from_stripe(
         data["charges"], data["refunds"], data["balance_transactions"], cutoff
     )
@@ -386,9 +403,9 @@ def end_to_end(seed, rows, clean_ledger, clean_source):
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def balance_blind_spot():
+def balance_blind_spot(base):
     """Lose one charge and its balance transaction from the raw files too."""
-    cutoff, data = load_ledger.load_stripe_files()
+    cutoff, data = load_ledger.load_stripe_files(base)
     balance, newer = stripe_ingest.fetch_balance(cutoff)
     if newer:
         print("  Stripe Balance API: not comparable, there is activity after the cutoff")
@@ -404,7 +421,9 @@ def main():
     parser.add_argument("--postgres", action="store_true")
     args = parser.parse_args()
 
-    rows, clean_ledger, clean_source = load_clean()
+    base = data_folder()
+    print(f"Using the data in {base.name}")
+    rows, clean_ledger, clean_source = load_clean(base)
     real = reconcile(clean_ledger, clean_source)
     print(f"Real data before planting: matched {real['matched']}, breaks {len(real['breaks'])}")
     if real["breaks"]:
@@ -420,7 +439,7 @@ def main():
     print_failures(results["hard"])
     print_blind_spot(clean_ledger, clean_source)
     if args.postgres:
-        balance_blind_spot()
+        balance_blind_spot(base)
         end_to_end(SEEDS[0], rows, clean_ledger, clean_source)
 
 

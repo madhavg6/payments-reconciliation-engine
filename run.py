@@ -42,7 +42,11 @@ def resume_folder(name):
 def newest_complete_folder():
     """Return the newest finished --fresh folder, or the original data folder."""
     complete = sorted(marker.parent for marker in RUNS.glob(f"*/{MARKER}"))
-    return complete[-1] if complete else DATA
+    if complete:
+        return complete[-1]
+    if (DATA / f"blocks_{BLOCKS}").is_dir():
+        return DATA
+    raise SystemExit("There is no saved data yet. Run: python run.py --fresh")
 
 
 def ingest(base, stages):

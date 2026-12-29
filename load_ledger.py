@@ -66,6 +66,15 @@ def load_stripe_files(base=DATA):
     return cutoff, data
 
 
+def excluded_net(transactions, excluded):
+    """Return the USD net of the balance transactions that were not posted.
+
+    Payouts, for example, are not in the ledger but do lower Stripe's balance.
+    """
+    ids = {record["group"][0] for record in excluded}
+    return sum(t["net"] for t in transactions if t["id"] in ids and t["currency"] == "usd")
+
+
 def no_network(*_args):
     raise RuntimeError("The saved Stripe data is incomplete. Run stripe_ingest.py")
 
@@ -109,12 +118,15 @@ def evaluate(conn, schema, base=DATA, stages=None):
 
         balance, newer = stripe_ingest.fetch_balance(cutoff)
         net = ledger.account_balance(conn, schema, "stripe_balance", "USD")
+        not_posted_net = excluded_net(transactions, parts["excluded"])
         if newer:
             checks.append(("SKIP", "Stripe balance: there is activity after the cutoff,"
                            " so the current balance cannot be compared"))
         else:
-            check(f"Stripe net in Postgres {net}, Balance API {balance.get('USD', 0)}",
-                  net == balance.get("USD", 0))
+            total = balance.get("USD", 0)
+            check(f"Stripe balance: ledger net {net} + excluded net {not_posted_net}"
+                  f" = {net + not_posted_net}, Balance API {total}",
+                  net + not_posted_net == total)
 
     with timed(stages, "reconcile"):
         results = {
@@ -128,7 +140,11 @@ def evaluate(conn, schema, base=DATA, stages=None):
         "stripe": data,
         "records": len(rows) + len(logs) + sum(len(items) for items in data.values()),
         "posted": (new, len(postings) - new),
-        "not_posted": {part: len(parts[part]) for part in ("awaiting", "excluded")},
+        "not_posted": {
+            "awaiting": len(parts["awaiting"]),
+            "excluded": len(parts["excluded"]),
+            "net of excluded balance transactions, in cents": not_posted_net,
+        },
         "checks": checks,
         "results": results,
         "matched": sum(r["matched"] for r in results.values()),

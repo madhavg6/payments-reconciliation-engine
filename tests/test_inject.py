@@ -6,6 +6,7 @@ from collections import Counter
 
 import pytest
 
+import inject
 from inject import SETS, plant, score, to_groups
 
 
@@ -85,8 +86,18 @@ def test_two_errors_reported_as_one_break():
     assert planted == [(False, True), (False, False)]
 
 
-# Planting
+# Data folder
 
+
+def test_scoring_prefers_the_original_data_but_works_without_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "DATA", tmp_path)
+    monkeypatch.setattr(inject.run, "newest_complete_folder", lambda: "newest run")
+    assert inject.data_folder() == "newest run"
+    (tmp_path / "blocks_100").mkdir()
+    assert inject.data_folder() == tmp_path
+
+
+# Planting
 
 @pytest.mark.parametrize("name", SETS)
 def test_same_seed_gives_the_same_errors_and_leaves_the_input_alone(name):
@@ -143,3 +154,26 @@ def test_group_with_a_real_break_is_never_used():
     for seed in range(20):
         _, _, answers = plant(data, source, SETS["easy"], random.Random(seed))
         assert real not in {a["group"] for a in answers}
+
+
+def test_too_few_groups_stops_with_a_clear_error():
+    # Keep 5 of the 10 identical groups. The hard set needs 8.
+    dropped = {f"0xi{i}" for i in range(5, 10)}
+    data = [r for r in clean_data() if r["group"][0] not in dropped]
+    with pytest.raises(RuntimeError, match="USDC identical: needs 8, has 5"):
+        plant(data, data, SETS["hard"], random.Random(1))
+
+
+def test_every_shortage_is_listed():
+    with pytest.raises(RuntimeError) as caught:
+        plant([], [], SETS["easy"], random.Random(1))
+    assert "USDC single: needs 40, has 0" in str(caught.value)
+    assert "USD single: needs 12, has 0" in str(caught.value)
+
+
+@pytest.mark.parametrize("name", SETS)
+def test_every_planned_group_is_damaged(name):
+    data = clean_data()
+    _, _, answers = plant(data, data, SETS[name], random.Random(1))
+    planned = sum(count for *_, count in SETS[name])
+    assert len({(a["currency"], a["group"]) for a in answers}) == planned

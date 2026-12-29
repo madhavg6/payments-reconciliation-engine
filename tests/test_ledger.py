@@ -249,3 +249,45 @@ def test_run_fails_on_breaks_or_incomplete_data(
             load_ledger.run(conn, schema)
     # The breaks are printed even when a completeness check fails.
     assert f"USDC: matched {2 - dropped_log}, breaks {int(dropped_log)}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "balance, status",
+    [(41, "PASS"), (941, "FAIL"), (40, "FAIL")],
+    ids=["payout-explains-it", "payout-ignored", "one-cent-off"],
+)
+def test_balance_check_accounts_for_excluded_payouts(
+    conn, schema, monkeypatch, capsys, balance, status
+):
+    charge = {
+        "id": "ch_1",
+        "amount": 1000,
+        "amount_captured": 1000,
+        "currency": "usd",
+        "status": "succeeded",
+        "captured": True,
+        "created": 1,
+        "balance_transaction": "txn_1",
+        "payment_method_details": {"type": "card"},
+    }
+    paid = {"id": "txn_1", "source": "ch_1", "type": "charge", "currency": "usd"}
+    payout = {"id": "txn_2", "source": "po_1", "type": "payout", "currency": "usd"}
+    data = {
+        "charges": [charge],
+        "refunds": [],
+        "balance_transactions": [
+            paid | {"amount": 1000, "fee": 59, "net": 941},
+            payout | {"amount": -900, "fee": 0, "net": -900},
+        ],
+    }
+    files = (BLOCK, BLOCK, [], [], {})
+    monkeypatch.setattr(load_ledger, "load_usdc_files", lambda *args: files)
+    monkeypatch.setattr(load_ledger, "load_stripe_files", lambda *args: (2, data))
+    monkeypatch.setattr(
+        load_ledger.stripe_ingest, "fetch_balance", lambda cutoff: ({"USD": balance}, False)
+    )
+    outcome = load_ledger.evaluate(conn, schema)
+    [(actual, label)] = [c for c in outcome["checks"] if "Balance API" in c[1]]
+    assert actual == status, label
+    assert "-900" in label
+    assert outcome["breaks"] == []

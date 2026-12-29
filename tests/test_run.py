@@ -81,6 +81,10 @@ def test_missing_or_changed_seed_fails(name):
 
 def test_default_uses_the_newest_complete_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "RUNS", tmp_path)
+    monkeypatch.setattr(run, "DATA", tmp_path / "data")
+    with pytest.raises(SystemExit, match="--fresh"):
+        run.newest_complete_folder()
+    (tmp_path / "data" / "blocks_100").mkdir(parents=True)
     assert run.newest_complete_folder() == run.DATA
     for name, complete in (("20260101", True), ("20260102", True), ("20260103", False)):
         (tmp_path / name).mkdir()
