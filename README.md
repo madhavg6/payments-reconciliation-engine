@@ -55,7 +55,7 @@ You need Python 3.11 or newer and four free accounts:
 **Windows (PowerShell)**
 
 ```powershell
-git clone <repository-url> recon
+git clone https://github.com/madhavg6/payments-reconciliation-engine.git recon
 cd recon
 py -3 -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -68,7 +68,7 @@ If PowerShell blocks the activation script, skip that line and use `.venv\Script
 **Mac/Linux**
 
 ```bash
-git clone <repository-url> recon
+git clone https://github.com/madhavg6/payments-reconciliation-engine.git recon
 cd recon
 python3 -m venv .venv
 source .venv/bin/activate
