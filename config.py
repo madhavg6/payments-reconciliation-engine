@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from psycopg.conninfo import conninfo_to_dict
 
 SECRET_NAMES = ("STRIPE_KEY", "ETHERSCAN_KEY", "ALCHEMY_KEY", "DATABASE_URL")
 USDC_CONTRACT = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -22,11 +23,25 @@ def get_secret(name):
     return value
 
 
+def secret_values():
+    """Return {label: value} for everything that must never be shown."""
+    values = {name: os.environ.get(name, "").strip() for name in SECRET_NAMES}
+    # Postgres errors can name the host without quoting the whole URL.
+    try:
+        parts = conninfo_to_dict(values["DATABASE_URL"])
+    except Exception:
+        parts = {}
+    host = parts.get("host") or ""
+    values["DATABASE_PASSWORD"] = parts.get("password") or ""
+    values["DATABASE_HOST"] = host
+    values["DATABASE_ENDPOINT"] = host.split(".")[0].removesuffix("-pooler")
+    return {label: value for label, value in values.items() if value}
+
+
 def redact(text):
     """Replace any secret in text. Use on everything built from an exception."""
     text = str(text)
-    for name in SECRET_NAMES:
-        value = os.environ.get(name, "").strip()
-        if value:
-            text = text.replace(value, f"<{name}>")
+    # Longest first, so a whole URL is replaced before the parts inside it.
+    for label, value in sorted(secret_values().items(), key=lambda x: -len(x[1])):
+        text = text.replace(value, f"<{label}>")
     return text

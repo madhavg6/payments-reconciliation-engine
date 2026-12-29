@@ -1,4 +1,4 @@
-"""Ingest Stripe charges, refunds, and balance transactions, then compare them.
+"""Ingest Stripe charges, refunds, and balance transactions.
 
 One cutoff time is saved on the first run and used for all three lists. Raw
 pages are saved unchanged, one per line, and later runs reuse them.
@@ -15,7 +15,6 @@ import stripe
 
 from config import get_secret, redact
 from http_util import Retryable, fetch
-from matcher import reconcile
 from normalize import from_stripe
 from raw_store import append_chunk, load_chunks
 
@@ -30,6 +29,10 @@ def send_page(name, cutoff, after):
     params = {"limit": PAGE_SIZE, "created[lte]": cutoff}
     if after:
         params["starting_after"] = after
+    return send_get(name, params)
+
+
+def send_get(name, params):
     return requests.get(
         URL + name,
         params=params,
@@ -96,6 +99,31 @@ def ingest_list(path, name, cutoff, send=send_page, sleep=time.sleep):
     return items, new
 
 
+def parse_balance(text):
+    """Return {currency: available + pending} from a Balance API response."""
+    body = json.loads(text)
+    if body.get("object") != "balance" or body.get("livemode") is not False:
+        raise RuntimeError("Stripe balance: not a sandbox balance")
+    totals = defaultdict(int)
+    for row in body["available"] + body["pending"]:
+        totals[row["currency"].upper()] += row["amount"]
+    return dict(totals)
+
+
+def fetch_balance(cutoff):
+    """Return (current balance, True if anything happened after the cutoff).
+
+    Stripe has no balance as of a past time, so the two are only comparable
+    when no balance transaction is newer than the cutoff.
+    """
+    _, balance = fetch(lambda: send_get("balance", {}), parse_balance)
+    newer = {"limit": 1, "created[gt]": cutoff}
+    _, body = fetch(lambda: send_get("balance_transactions", newer), json.loads)
+    if body.get("object") != "list":
+        raise RuntimeError("Stripe balance_transactions: response is not a list")
+    return balance, bool(body["data"])
+
+
 def balance_totals(transactions):
     """Return {type: [count, gross, fee, net]}. Stop if gross - fee != net."""
     totals = defaultdict(lambda: [0, 0, 0, 0])
@@ -111,14 +139,10 @@ def balance_totals(transactions):
 def print_report(data, cutoff):
     transactions = data["balance_transactions"]
     parts = from_stripe(data["charges"], data["refunds"], transactions, cutoff)
-    result = reconcile(parts["ledger"], parts["source"])
-    if not result["matched"] and not result["breaks"]:
-        raise RuntimeError("Nothing to compare. Was the sandbox seeded?")
+    if not transactions:
+        raise RuntimeError("No balance transactions. Was the sandbox seeded?")
 
-    print(f"\nLedger {len(parts['ledger'])}, source {len(parts['source'])}")
-    print(f"Matched {result['matched']}, breaks {len(result['breaks'])}")
-    for b in result["breaks"]:
-        print(f"  {b}")
+    print(f"\nTo post {len(parts['ledger'])}, to check against {len(parts['source'])}")
 
     print("\nBalance transactions, in cents (fees are not independently checked)")
     print(f"  {'type':<18} {'count':>5} {'gross':>9} {'fee':>7} {'net':>9}")
