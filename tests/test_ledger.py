@@ -9,6 +9,7 @@ from psycopg import sql
 
 import config
 import ledger
+import load_ledger
 from ledger import ZERO_ADDRESS, post, read_stripe, read_usdc, transaction
 from load_ledger import covers_range
 from matcher import reconcile
@@ -232,3 +233,40 @@ def test_same_id_twice_or_a_float_is_refused(conn, schema):
     with pytest.raises(TypeError):
         post(conn, schema, [posting | {"amount": 5.0}])
     assert count(conn, schema) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "dropped_log, covered, message",
+    [
+        (False, True, None),
+        (True, True, "found 1 breaks"),
+        (False, False, "completeness check failed"),
+        (True, False, "completeness check failed"),
+    ],
+)
+def test_run_fails_on_breaks_or_incomplete_data(
+    conn, schema, monkeypatch, capsys, dropped_log, covered, message
+):
+    def word(value):
+        return "0x" + f"{value:064x}"
+
+    logs = [
+        {"transactionHash": tx, "topics": ["", word(10), word(11)], "data": word(5)}
+        for tx in ("0xt1", "0xt2")
+    ]
+    sender, receiver = "0x" + f"{10:040x}", "0x" + f"{11:040x}"
+    rows = [row(tx, sender, receiver) for tx in ("0xt1", "0xt2")]
+    files = (BLOCK, BLOCK, rows, logs[dropped_log:], {"etherscan": covered})
+    empty = {name: [] for name in ("charges", "refunds", "balance_transactions")}
+    monkeypatch.setattr(load_ledger, "load_usdc_files", lambda blocks: files)
+    monkeypatch.setattr(load_ledger, "load_stripe_files", lambda: (0, empty))
+    monkeypatch.setattr(
+        load_ledger.stripe_ingest, "fetch_balance", lambda cutoff: ({}, False)
+    )
+    if message is None:
+        load_ledger.run(conn, schema)
+    else:
+        with pytest.raises(RuntimeError, match=message):
+            load_ledger.run(conn, schema)
+    # The breaks are printed even when a completeness check fails.
+    assert f"USDC: matched {2 - dropped_log}, breaks {int(dropped_log)}" in capsys.readouterr().out

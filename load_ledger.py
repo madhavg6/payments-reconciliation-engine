@@ -120,12 +120,18 @@ def run(conn, schema):
               net == balance.get("USD", 0))
 
     print("\nReconciliation (ledger side read from Postgres)")
-    print_result("USDC", reconcile(usdc, from_alchemy(logs)))
-    print_result("Stripe", reconcile(stripe, parts["source"]))
+    results_by_name = {
+        "USDC": reconcile(usdc, from_alchemy(logs)),
+        "Stripe": reconcile(stripe, parts["source"]),
+    }
+    for name, result in results_by_name.items():
+        print_result(name, result)
     # Raised last, so a failed check never hides the breaks that explain it.
     if not all(results):
         raise RuntimeError("A completeness check failed, so do not trust these results")
-
+    breaks = sum(len(result["breaks"]) for result in results_by_name.values())
+    if breaks:
+        raise RuntimeError(f"Reconciliation found {breaks} breaks")
 
 def main():
     started = time.perf_counter()
